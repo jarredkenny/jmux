@@ -787,6 +787,52 @@ jmux's own settings live in `~/.config/jmux/config.json` (sidebar width, claude 
 - **Target Bun, not Node.** Code uses `Bun.spawn`, `Bun.spawnSync`, `Bun.$`, `FileSink`-style stdin writes, and `bun-pty`. Don't replace these with Node equivalents or add a Node-targeted build.
 - **A Bun spawn inherits the environment jmux *started* with, not the one it has now.** `Bun.spawn`/`Bun.spawnSync` without an explicit `env` pass the environment as of process start, so every variable `main.ts` assigns at runtime — `JMUX_DIR`, `JMUX_COPY`, `JMUX_USER_CONF` — is invisible to the child. Anything that can **start a tmux server** must therefore pass `env: { ...process.env }`: `tmux-pty.ts`, `demo/setup.ts` and `snapshot/runner.ts` all do, and each learned it the same way. The failure is silent and total — `$JMUX_DIR` expands to empty, `source-file "/config/defaults.conf"` finds nothing, `core.conf` never runs, and the tmux status bar returns with no error anywhere. Commands that merely *target* an existing session (`runTmux`, `cli/tmux.ts`, the `-C attach` control client) can't start a server and don't need it.
 - **The session sanitization rule.** tmux session names reject `.` and `:`. Worktree creation uses `sanitizeTmuxSessionName` once and reuses that single name for the worktree directory, the `wtm create` argument, *and* the tmux session. Splitting these creates drift between the directory on disk and the session name. See `main.ts:1217` and commit `f43c5c1`.
+- **jmux's stderr *is* the terminal, so nothing may write to it while the TUI
+  owns the screen.** A byte written after `\x1b[?1049h` lands on the composited
+  frame, and the renderer re-emits only cells whose attributes changed, so it
+  may never be painted over. `notify` (`src/log.ts`) is the one primitive: it
+  always logs, writes to stderr only before the alt screen, and toasts after.
+  `setTuiActive` is called in the same breath as the escape sequence that makes
+  it true, and the toast sink is registered separately — later, once the
+  bindings `showToast` closes over exist — with a notice raised in the gap held
+  and flushed rather than falling back to stderr. `once` is opt-in: a
+  configuration complaint repeats on every hot reload and is noise the second
+  time, but a second failed authentication is a fact about a second attempt.
+  The prefix belongs to the channel, so a message must not carry `jmux:` of its
+  own — every `resolveTitleConfig` warning used to land in jmux.log as
+  `[jmux] jmux: …`. `console.*` is correct only in the subcommand branches
+  above the alt-screen enable, and in `src/cli/`. The gap is invisible to unit
+  tests, which is why `boot-smoke.test.ts` boots a jmux with an unauthenticated
+  code host and asserts nothing after `1049h` carries the stderr prefix.
+
+- **A control character must never reach a cell.** `renderer.ts` emits
+  `cell.char` verbatim and `cellWidth` scores `ESC`, `\n` and C1 as one column,
+  so one of them desynchronises the frame's column model from the real cursor
+  for the rest of the frame and defeats the SGR diffing. `writeString` and
+  `writeCell` are the one door and they substitute a **space** — not a drop,
+  which would shorten the painted run against the width the caller already
+  measured with `textCols` and reintroduce the drift. This is why there is no
+  per-source sanitizer for tracker issue titles, merge request titles or toast
+  text built from adapter error messages: the boundary covers every source,
+  including ones not yet written. `parseTitle` keeps its own pass because that
+  one picks a good title; this one only guarantees the frame.
+
+- **A throw in a registered handler has nowhere to go.** `uncaughtException`
+  exits, so an event handler is the one place an exception kills jmux — the
+  frame loop, SIGWINCH and the pty reader all run with no caller to catch them,
+  and the pty reader is fed arbitrary bytes written by whatever is in a pane.
+  `guarded()` / `reportHandlerError()` (`main.ts`) make a fault cost the event
+  rather than the process. The decision itself is `HandlerErrorFilter` in
+  `log.ts` — deduped on tag and message so a fault reproducing at 60fps is one
+  log line, and capped, because a message carrying a coordinate defeats the
+  dedupe and would grow the set at the repaint rate. At the cap it says so once:
+  an unbounded log and a log that silently ends are the same bug twice. It lives
+  beside `notify` rather than in `main.ts` so a test can import it. A **write** error is the exception: `EIO`/`EPIPE` says
+  the terminal is gone, so there is nothing left to paint on and it tears down
+  through `cleanup()`, which releases the snapshot lock the old `exit(1)` path
+  abandoned. Teardown's own writes go through `restoreTerminal()` for the same
+  reason — the tty closing under teardown is ordinary, not exceptional.
+
 - **Wide characters.** Column bookkeeping is sensitive. Any new code that writes to a `CellGrid` needs to handle width-2 cells by leaving a width-0 continuation cell after them. See existing patterns in `renderer.ts` toolbar rendering and `sidebar.ts`.
 - **OSC 52 clipboard passthrough.** `forwardOsc52` in `main.ts` buffers across chunked PTY data so copy sequences survive split reads. Don't replace it with a naive regex scan.
 - **`main.ts` is the one file no unit test can reach**, because it spawns tmux at import time and so cannot be imported. `src/__tests__/boot-smoke.test.ts` is the suite's single integration test and covers exactly that gap: it boots jmux under a real pty and asserts it is still alive six seconds later. It exists because the gap shipped a bug — a function defined near the top of main.ts and *called* at module scope reached a `let` declared 1500 lines below and died in its temporal dead zone before the first frame. tsc can't see that (the access is through a call, not a direct reference) and no unit test can either. **Anything called at module scope in main.ts must only touch bindings declared above it**; the established idiom for startup-time work that wants a repaint is `if (stdinReady) scheduleRender()`.

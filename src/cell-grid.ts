@@ -76,6 +76,34 @@ export function isImagePlaceholder(cell: Cell): boolean {
   return cell.char.codePointAt(0) === IMAGE_PLACEHOLDER_CP;
 }
 
+/**
+ * Whether a codepoint may never occupy a cell.
+ *
+ * `renderer.ts` emits `cell.char` verbatim, and `cellWidth` scores every one of
+ * these as one column — so a single `ESC` reaching a cell desynchronises the
+ * frame's column model from the real cursor for the rest of the frame and
+ * defeats the SGR diffing, and a `\n` moves the real cursor while the model
+ * believes it advanced one column. This is the hazard `parseTitle` states for
+ * one feature; the same text arrives from tracker issue titles, merge request
+ * titles and the error messages `showToast` carries, none of which had a
+ * boundary of their own.
+ *
+ * C1 (0x80-0x9f) is here because `\x9b` is a CSI introducer in its own right.
+ *
+ * A control character becomes a **space** at the two call sites rather than
+ * being dropped: dropping shortens the painted run against the width the caller
+ * already measured with `textCols`, which is the column drift this exists to
+ * prevent, reintroduced by the guard against it.
+ *
+ * Not exported, and the substitution is written inline at both call sites
+ * rather than through a helper returning `{ ch, cp }`: `writeString` runs its
+ * body once per character for every string on every surface at the repaint
+ * rate, and that object was the only allocation in a loop that had none.
+ */
+function isControlCodePoint(cp: number): boolean {
+  return cp < 0x20 || cp === 0x7f || (cp >= 0x80 && cp <= 0x9f);
+}
+
 export function cellWidth(cp: number): number {
   if (cp < 0x1100) return 1;
   // One cell, always. It sits in a plane the emoji catch-all below would
@@ -124,13 +152,15 @@ export function writeCell(
 ): number {
   if (row < 0 || row >= grid.rows) return 0;
   if (col < 0 || col >= grid.cols) return 0;
-  const cp = ch.codePointAt(0) ?? 0;
+  let cp = ch.codePointAt(0) ?? 0;
+  let glyph = ch;
+  if (isControlCodePoint(cp)) { glyph = " "; cp = 0x20; }
   const w = cellWidth(cp);
   // Refuse a wide glyph that would overflow the grid — matches writeString.
   if (w === 2 && col + 1 >= grid.cols) return 0;
 
   const cell = grid.cells[row][col];
-  cell.char = ch;
+  cell.char = glyph;
   cell.width = w;
   // Text over a cell means the cell shows text. Clearing the image mark here
   // is what lets the image layer discover occlusion by reading the finished
@@ -400,12 +430,14 @@ export function writeString(
   for (const ch of text) {
     if (c >= grid.cols) break;
     if (c < 0) { c++; continue; }
-    const cp = ch.codePointAt(0) ?? 0;
+    let cp = ch.codePointAt(0) ?? 0;
+    let glyph = ch;
+    if (isControlCodePoint(cp)) { glyph = " "; cp = 0x20; }
     const w = cellWidth(cp);
     // Skip wide chars that would overflow the grid
     if (w === 2 && c + 1 >= grid.cols) break;
     const cell = grid.cells[row][c];
-    cell.char = ch;
+    cell.char = glyph;
     cell.width = w;
     cell.image = undefined; // see writeCell — text over a cell is text
     if (attrs) {

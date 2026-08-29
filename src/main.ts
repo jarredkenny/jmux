@@ -248,7 +248,7 @@ import { chipAtCol, type PlacedChip } from "./band-layout";
 import { OtelReceiver } from "./otel-receiver";
 import { computeFrameLayout, sidebarBottomRow, SIDEBAR_MIN_TERM_COLS, type FrameLayout } from "./frame-layout";
 import { AgentStateTracker, coerceStaleAgentState } from "./agent-state";
-import { logError } from "./log";
+import { logError, notify, setTuiActive, setNoticeSink, HandlerErrorFilter } from "./log";
 import { AGENT_INTEGRATIONS, installAllAgents, screenTierMayWrite } from "./agent-hooks/registry";
 import { BUILTIN_SIGNATURES, classifyPaneScreen, compileSignatures, hasSignatureFor } from "./agent-screen";
 import { resolve, dirname, basename } from "path";
@@ -272,6 +272,30 @@ function logCrash(kind: string, err: unknown): void {
   // stderr bleeds into and corrupts the rendered screen. crash.log is the
   // reliable record; `cat ~/.config/jmux/crash.log` to read it.
 }
+/**
+ * What a throw out of a guarded handler costs. The rules are in `log.ts`, which
+ * a test can import; this file only performs the verdict.
+ *
+ * Up here with `cleanupRunning`, and for the same reason: `reportHandlerError`
+ * reads it, and it is reachable from `renderFrame()` call sites that sit above
+ * where it would naturally live.
+ */
+const handlerErrors = new HandlerErrorFilter();
+
+/**
+ * The single teardown in flight, if any. See `cleanup` for what it guards.
+ *
+ * Declared *here*, thousands of lines above the function that owns it, because
+ * `reportHandlerError` calls `cleanup()` from the frame loop's catch block —
+ * and `function cleanup` is hoisted while a `let` is not. A terminal-gone error
+ * raised while module evaluation is still running would otherwise throw a
+ * temporal-dead-zone `ReferenceError` out of the one block whose job is to stop
+ * an error killing the process. That is the hazard CLAUDE.md names and
+ * boot-smoke.test.ts exists for, and no test can reach it: the happy path never
+ * enters the branch.
+ */
+let cleanupRunning: Promise<void> | null = null;
+
 process.on("uncaughtException", (e) => {
   logCrash("uncaughtException", e);
   // Minimal terminal restore (exit alt-screen, show cursor) then fail fast.
@@ -535,20 +559,19 @@ if (demoMode) {
 }
 
 /**
- * Config complaints already said, so a hot reload of an unrelated key doesn't
- * repeat them. Keyed on the message itself: the same bad value stays quiet,
- * a *newly* bad one still speaks up.
+ * Report a bad configuration value once.
+ *
+ * `once` is what stops a hot reload of an unrelated key repeating a complaint
+ * the user has already read. Keyed on the message itself: the same bad value
+ * stays quiet, a *newly* bad one still speaks up.
+ *
+ * The channel is `notify`'s to pick. This runs both at boot — before the alt
+ * screen, where stderr is what a user watching their first run sees — and from
+ * the config watcher, which rebuilds the title generator long after the alt
+ * screen has taken the terminal and where stderr is frame corruption.
  */
-const configWarnings = new Set<string>();
-
 function warnConfig(message: string): void {
-  if (configWarnings.has(message)) return;
-  configWarnings.add(message);
-  // Both channels on purpose. stderr is what a user watching their first run
-  // sees; jmux.log is what they can still read after the alt screen has taken
-  // the terminal, which is where a hot-reload complaint lands.
-  process.stderr.write(`${message}\n`);
-  logError("jmux", message);
+  notify("jmux", message, { once: true });
 }
 
 let configStore: ConfigStore;
@@ -1511,6 +1534,10 @@ async function performBoot(opts: {
 
 // Enter alternate screen, raw mode, enable mouse tracking
 process.stdout.write("\x1b[?1049h");
+// From this byte on, stderr is the rendered frame. `notify` reads this flag to
+// pick its channel, so it has to be set in the same breath as the escape that
+// makes it true — see setTuiActive.
+setTuiActive(true);
 process.stdout.write("\x1b[?1000h"); // mouse button tracking
 process.stdout.write("\x1b[?1003h"); // mouse motion tracking (hover)
 process.stdout.write("\x1b[?1006h"); // SGR extended mouse mode
@@ -2034,31 +2061,33 @@ const adapters = new ActiveAdapters(
     : createAdapters(configStore.config.adapters),
 );
 const infoPanel = new InfoPanel({ viewIds: [], viewLabels: new Map() });
-let panelViews = parseViews(configStore.config.panelViews);
+let panelViews = parseViews(configStore.config.panelViews, warnConfig);
 const viewStates = new Map<string, ViewState>();
 for (const view of panelViews) {
   viewStates.set(view.id, createViewState());
 }
 
 /**
- * Report an adapter that failed to authenticate at startup, on every channel
- * that can carry it.
+ * Report an adapter that failed to authenticate at startup.
  *
- * It used to be `process.stderr` alone, which the alt screen swallows — so the
- * whole visible consequence of a failed code host was that the MR tabs were not
- * there, with nothing anywhere saying why, and `docs/connecting.md` telling
- * people to go read a log line that was never written. Both channels, for the
- * reason `resolveTitleConfig` uses both: the terminal is gone by now, and one
- * toast is the only thing a user is actually looking at.
+ * This is the one notice that is *always* raised with the alt screen already
+ * up: `initAdapters` runs from a `queueMicrotask`, so it cannot resolve before
+ * module evaluation has enabled it. Writing to stderr here therefore painted
+ * the failure over the first frame every boot — which is how the reasoning
+ * below was arrived at the wrong way round. It used to be stderr alone, which
+ * the alt screen swallows, so the whole visible consequence of a failed code
+ * host was that the MR tabs were not there with nothing saying why; the fix
+ * added a second channel rather than choosing between them. `notify` chooses,
+ * and the toast is the half a user is actually looking at.
+ *
+ * Deliberately not `once`: an adapter re-authenticated after a credential swap
+ * is a new attempt, and a second failure is a fact about it.
  */
 function reportAdapterAuthFailure(adapter: { type: string; authState: string; authHint: string }): void {
   const why = adapter.authState === "unreachable"
     ? "could not be reached"
     : `auth failed — check ${adapter.authHint}`;
-  const msg = `${adapter.type} adapter ${why}`;
-  process.stderr.write(`jmux: ${msg}\n`);
-  logError("jmux", msg);
-  showToast(msg);
+  notify("jmux", `${adapter.type} adapter ${why}`);
 }
 
 async function initAdapters(): Promise<void> {
@@ -2611,6 +2640,13 @@ function showToast(text: string): void {
   statusToast = { text, expiresAt: Date.now() + TOAST_MS };
   scheduleRender();
 }
+
+// Registered here rather than beside `setTuiActive` above, because a sink is
+// only useful once the bindings it closes over exist: `showToast` is hoisted,
+// but `statusToast` and `scheduleRender` are not, and calling it earlier would
+// be exactly the temporal-dead-zone hazard boot-smoke.test.ts exists for.
+// `notify` holds anything raised in the gap and flushes it on this line.
+setNoticeSink(showToast);
 
 function toastLabel(): string | null {
   if (!statusToast) return null;
@@ -4842,7 +4878,75 @@ function computeModalOverlay(activeLayout: FrameLayout): {
   return { grid, cursor };
 }
 
+/**
+ * Report a throw that escaped an event handler, and decide whether jmux can go
+ * on.
+ *
+ * Shared by the frame loop, SIGWINCH, the pty reader and the screen-bridge
+ * write so they cannot disagree about what a fault costs. The decision is
+ * `HandlerErrorFilter`'s; this is only the four effects it can ask for.
+ */
+function reportHandlerError(tag: string, err: unknown): void {
+  switch (handlerErrors.classify(tag, err)) {
+    case "teardown":
+      // Nothing left to paint on, and the next frame would fail the same way.
+      logCrash(tag, err);
+      void cleanup();
+      return;
+    case "report":
+      logCrash(tag, err);
+      return;
+    case "cap-notice":
+      logError(tag, `suppressing further handler errors after ${handlerErrors.cap} distinct messages`);
+      return;
+    case "ignore":
+      return;
+  }
+}
+
+/**
+ * Wrap an event handler so a throw inside it costs the event, not the process.
+ *
+ * Registered handlers are the one place an exception has nowhere to go: there
+ * is no caller to catch it, so it reaches `uncaughtException`, which exits. The
+ * pty reader is the sharpest case — it is fed arbitrary bytes written by
+ * whatever is running in a pane, which is the least trustworthy input jmux
+ * takes and the only one that arrives thousands of times a second.
+ */
+function guarded<A extends unknown[]>(tag: string, fn: (...args: A) => void): (...args: A) => void {
+  return (...args: A) => {
+    try {
+      fn(...args);
+    } catch (err) {
+      reportHandlerError(tag, err);
+    }
+  };
+}
+
+/**
+ * Paint one frame, and survive a frame that cannot be painted.
+ *
+ * `paintFrame` runs from a `setTimeout`, from SIGWINCH and from a dozen direct
+ * callers, none of which had a guard — so any throw inside it became an
+ * `uncaughtException`, and that handler exits. crash.log records six of these,
+ * every one an `EIO` write against a terminal that had already gone away. A
+ * dropped frame is the right cost for a fault in one: the next repaint is
+ * milliseconds away and the state behind it is untouched.
+ *
+ * A write error is the exception, because it is not a fault in the frame — it
+ * says the terminal is gone, so there is nothing left to paint on and the next
+ * frame would only fail the same way. That tears down through `cleanup`, which
+ * releases the snapshot lock the old `process.exit(1)` path abandoned.
+ */
 function renderFrame(): void {
+  try {
+    paintFrame();
+  } catch (err) {
+    reportHandlerError("render", err);
+  }
+}
+
+function paintFrame(): void {
   if (writesPending > 0) return;
 
   // The footer is disabled (footerEnabled: false — see footer-removal notes),
@@ -9929,7 +10033,7 @@ async function handlePaletteAction(result: PaletteResult): Promise<void> {
       // rather than a form the user has to fill in blind.
       const id = `${label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")}-${Date.now().toString(36)}`;
       configStore.saveView({ ...view, id, label });
-      panelViews = parseViews(configStore.config.panelViews);
+      panelViews = parseViews(configStore.config.panelViews, warnConfig);
       viewStates.set(id, createViewState());
       refreshPanelViews();
       // A saved view is a new stage as far as the sidebar is concerned, so the
@@ -10830,7 +10934,7 @@ let graphicsPending = "";
  */
 const placementTracker = new PlacementTracker();
 
-pty.onData((data: string) => {
+pty.onData(guarded("pty", (data: string) => {
   forwardOsc52(data);
 
   let feed = data;
@@ -10867,13 +10971,22 @@ pty.onData((data: string) => {
   // itself the activity.
   markOutputActivity();
   writesPending++;
-  bridge.write(feed).then(() => {
+  // `finally`, not `then`. `paintFrame` bails while `writesPending > 0`, and
+  // `ScreenBridge.write` wraps xterm's write in a Promise executor — so a throw
+  // in there arrives as a *rejection*, which a bare `.then` never sees. The
+  // counter then stayed above zero for the life of the process and jmux stopped
+  // painting, silently: the only other channel is `unhandledRejection`, which
+  // is deliberately log-only so a survivable background rejection cannot kill
+  // the TUI. A frame of pane output is lost either way; the renderer is not.
+  bridge.write(feed).catch((err) => {
+    reportHandlerError("bridge", err);
+  }).finally(() => {
     writesPending--;
     if (writesPending === 0) {
       scheduleRender();
     }
   });
-});
+}));
 
 // --- Stdin ---
 
@@ -10899,7 +11012,7 @@ themeRequeryInterval = setInterval(() => {
 
 // --- Resize ---
 
-process.on("SIGWINCH", () => {
+process.on("SIGWINCH", guarded("sigwinch", () => {
   // A modal that can re-lay out keeps its state; one that cannot is closed,
   // exactly as it always was. `closeModal()` rather than the bare `close()`
   // resizeOrClose already performed, because it also clears the result
@@ -10914,7 +11027,7 @@ process.on("SIGWINCH", () => {
   inputRouter.cancelDrag();
   relayout(); // resizes the grid's tiles too — see the note in relayout()
   maybeReprobeCellSize();
-});
+}));
 
 // --- Config file watcher ---
 
@@ -12558,6 +12671,23 @@ async function start(): Promise<void> {
 
 // --- Cleanup ---
 
+/**
+ * Write to the terminal during teardown, tolerating a terminal that is already
+ * gone.
+ *
+ * Every `EIO` in crash.log is one of these. Teardown runs *because* the session
+ * is ending, so the tty being closed under it is ordinary rather than
+ * exceptional — and a throw here escaped to the `uncaughtException` handler,
+ * which skipped the rest of teardown and exited 1, abandoning the snapshot
+ * lock. Restoring the terminal is best-effort by nature: there is no recovery
+ * from "the terminal is gone" other than carrying on with the rest.
+ */
+function restoreTerminal(seq: string): void {
+  try {
+    process.stdout.write(seq);
+  } catch {}
+}
+
 function cleanupSync(): void {
   killDiffProcess();
   glassView?.teardown(); // detach any Command Center mirror clients explicitly
@@ -12569,11 +12699,11 @@ function cleanupSync(): void {
   if (viewSaveTimer !== null) { clearTimeout(viewSaveTimer); viewSaveTimer = null; }
   configWatcher?.close();
   control.close().catch(() => {});
-  process.stdout.write("\x1b[?2004l"); // disable bracketed paste mode
-  process.stdout.write("\x1b[?1000l"); // disable mouse button tracking
-  process.stdout.write("\x1b[?1003l"); // disable mouse motion tracking
-  process.stdout.write("\x1b[?1006l"); // disable SGR mouse mode
-  process.stdout.write("\x1b[?1004l"); // disable focus reporting
+  restoreTerminal("\x1b[?2004l"); // disable bracketed paste mode
+  restoreTerminal("\x1b[?1000l"); // disable mouse button tracking
+  restoreTerminal("\x1b[?1003l"); // disable mouse motion tracking
+  restoreTerminal("\x1b[?1006l"); // disable SGR mouse mode
+  restoreTerminal("\x1b[?1004l"); // disable focus reporting
   ptyPixels?.stop();
   // Our per-pane browser runtime directories. The browsers themselves are
   // gone with the tmux server or will idle out; what is left is empty
@@ -12583,9 +12713,14 @@ function cleanupSync(): void {
   // screen clears the placements, but the transmitted data outlives it — the
   // terminal keeps it until told otherwise, and jmux exiting is the last chance
   // to tell it.
-  process.stdout.write(renderer.teardownImages());
-  process.stdout.write("\x1b[?25h");
-  process.stdout.write("\x1b[?1049l");
+  restoreTerminal(renderer.teardownImages());
+  restoreTerminal("\x1b[?25h");
+  restoreTerminal("\x1b[?1049l");
+  // The frame is gone, so stderr is the user's terminal again and a notice
+  // raised from here on has somewhere real to go. The boot-failure report below
+  // depends on this.
+  setTuiActive(false);
+  setNoticeSink(null);
   if (process.stdin.setRawMode) {
     process.stdin.setRawMode(false);
   }
@@ -12594,7 +12729,31 @@ function cleanupSync(): void {
   }
 }
 
-async function cleanup(): Promise<void> {
+/**
+ * Tear the TUI down and exit.
+ *
+ * `final` is written to stderr immediately before the exit, and it has to be
+ * here rather than at the call site: `process.exit` terminates synchronously,
+ * so a `.finally` chained onto this promise never runs. The boot-failure
+ * report below was written that way and had therefore never once printed —
+ * exactly the silence its own comment was added to fix. It also exited 0, so
+ * nothing scripting jmux could tell a failed start from a normal quit.
+ */
+function cleanup(final?: { message: string; code: number }): Promise<void> {
+  // One teardown, however many callers. There are five — the pty exit, three
+  // signals, and a terminal-gone error out of `reportHandlerError` — and the
+  // last one arrives in bursts: when a tty dies the render write and the pty
+  // read fail in the same tick, so without this `cleanupSync` ran twice and
+  // released the snapshot lock, tore down the browser runtime tree and stopped
+  // the snapshotter concurrently with itself.
+  //
+  // The first caller's `final` wins. A second reason arriving mid-teardown is
+  // not lost — `logCrash` already has it — and there is one terminal to print
+  // on.
+  return (cleanupRunning ??= runCleanup(final));
+}
+
+async function runCleanup(final?: { message: string; code: number }): Promise<void> {
   // Stop retrying to acquire the lock (a locked-out boot may still be polling).
   lockRetrier?.stop();
   if (snapshotter) {
@@ -12606,7 +12765,12 @@ async function cleanup(): Promise<void> {
     await boot.snapshotLock.release().catch(() => undefined);
   }
   cleanupSync();
-  process.exit(0);
+  // After cleanupSync, which restored the terminal and cleared the TUI flag —
+  // so stderr is the user's terminal again and this cannot corrupt a frame.
+  if (final) {
+    try { process.stderr.write(final.message); } catch {}
+  }
+  process.exit(final?.code ?? 0);
 }
 
 pty.onExit(() => void cleanup());
@@ -12620,16 +12784,14 @@ start().catch((e) => {
   logCrash("boot", e);
   // Say *something*. logCrash deliberately keeps stderr clear while the alt
   // screen is up, which is right — but a boot failure then restored the
-  // terminal and exited 0, so jmux "just didn't run" with no output anywhere
-  // the user would look. cleanup() has torn the TUI down by now, so stderr is
-  // safe and is the only channel left.
-  void cleanup().finally(() => {
-    const reason = e instanceof Error ? e.message : String(e);
-    try {
-      process.stderr.write(
-        `\njmux failed to start: ${reason}\n` +
-        `Full stack: ${homedir()}/.config/jmux/crash.log\n`,
-      );
-    } catch {}
+  // terminal and said nothing, so jmux "just didn't run" with no output
+  // anywhere the user would look. `cleanup` writes this after teardown, where
+  // stderr is safe and is the only channel left.
+  const reason = e instanceof Error ? e.message : String(e);
+  void cleanup({
+    message:
+      `\njmux failed to start: ${reason}\n` +
+      `Full stack: ${homedir()}/.config/jmux/crash.log\n`,
+    code: 1,
   });
 });

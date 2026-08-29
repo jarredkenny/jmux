@@ -624,3 +624,53 @@ describe("DEFAULT_CELL", () => {
     expect(DEFAULT_CELL.dim).toBe(false);
   });
 });
+
+
+// --- The control-character boundary ---
+//
+// `renderer.ts` emits `cell.char` verbatim, so a cell holding an ESC or a
+// newline desynchronises the frame's column model from the real cursor for the
+// rest of the frame. The strings that reach these two functions include tracker
+// issue titles, merge request titles and toast text built from adapter error
+// messages — none of which jmux writes and all of which can carry anything.
+describe("control characters never reach a cell", () => {
+  test("writeString replaces them with a space", () => {
+    const grid = createGrid(10, 1);
+    writeString(grid, 0, 0, "a\x1bb\nc\x7fd");
+    const row = grid.cells[0].map((cell) => cell.char).join("");
+    expect(row.startsWith("a b c d")).toBe(true);
+  });
+
+  test("writeCell replaces them with a space", () => {
+    const grid = createGrid(4, 1);
+    expect(writeCell(grid, 0, 0, "\x1b")).toBe(1);
+    expect(grid.cells[0][0].char).toBe(" ");
+  });
+
+  test("C1 is covered, because 0x9b is a CSI introducer of its own", () => {
+    const grid = createGrid(4, 1);
+    writeString(grid, 0, 0, "\x9b[2J");
+    expect(grid.cells[0][0].char).toBe(" ");
+    expect(grid.cells[0][1].char).toBe("[");
+  });
+
+  // Replaced rather than dropped: dropping shortens the painted run against the
+  // width the caller already measured, which is the same column drift the
+  // boundary exists to prevent.
+  test("the column count is what textCols predicted", () => {
+    const text = "ab\x1bcd";
+    const grid = createGrid(20, 1);
+    writeString(grid, 0, 0, text);
+    writeString(grid, 0, textCols(text), "|");
+    expect(grid.cells[0][textCols(text)].char).toBe("|");
+    expect(grid.cells[0].map((c) => c.char).join("").startsWith("ab cd|")).toBe(true);
+  });
+
+  test("an image placeholder is not a control character", () => {
+    const grid = createGrid(4, 1);
+    const placeholder = String.fromCodePoint(0x10eeee);
+    writeCell(grid, 0, 0, placeholder);
+    expect(grid.cells[0][0].char).toBe(placeholder);
+    expect(grid.cells[0][0].width).toBe(1);
+  });
+});

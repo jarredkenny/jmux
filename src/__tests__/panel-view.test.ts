@@ -690,3 +690,29 @@ describe("sidebar visibility per stage", () => {
     expect(toggleViewUnstarted(views(), "nope")).toEqual(views());
   });
 });
+
+
+// The complaint about an invalid combination used to go straight to
+// `process.stderr`, once per bad entry with no dedupe — and this runs again on
+// every config hot reload, so a settings screen persisting on its 250ms
+// debounce painted a burst of them over the sidebar.
+//
+// `warn` is injected, so this stays a test of a parser: no sink to register, no
+// process-wide state to reset, and nothing written to disk.
+describe("parseViews reports a bad combination through the injected warn", () => {
+  const BAD = [{ id: "x", label: "X", source: "mrs", filter: { scope: "assigned" } }];
+
+  test("the entry is discarded and the caller is told which one", () => {
+    const warnings: string[] = [];
+    // An empty result falls back to the defaults, so the assertion is that the
+    // bad entry is not among them rather than that nothing came back.
+    const views = parseViews(BAD, (m) => warnings.push(m));
+    expect(views.some((v) => v.id === "x")).toBe(false);
+    expect(warnings.length).toBe(1);
+    expect(warnings[0]).toContain('invalid panelView "x"');
+  });
+
+  test("a caller with nowhere to put a complaint gets silence, not a crash", () => {
+    expect(() => parseViews(BAD)).not.toThrow();
+  });
+});

@@ -44,6 +44,7 @@ import { loadUserConfig, type JmuxConfig } from "../config";
 import { RepoFactsCache } from "../repo-settings";
 import { INTERNAL_SESSION_FILTER } from "../glass/internal-sessions";
 import { SessionState } from "../session-state";
+import { notify } from "../log";
 import { LinearAdapter } from "../adapters/linear";
 import { US, splitFields } from "../tmux-fields";
 import {
@@ -532,10 +533,21 @@ async function authenticatedTracker(): Promise<LinearAdapter> {
   return adapter;
 }
 
+/**
+ * Where a config complaint goes in the CLI.
+ *
+ * `ctl` writes JSON to stdout, so stderr is free and is the right channel — and
+ * `notify` picks it correctly here because the CLI never enables the alt
+ * screen, so `tuiActive` is false for the life of the process.
+ */
+function warnConfig(message: string): void {
+  notify("panelViews", message, { once: true });
+}
+
 /** Read config + tmux + tracker and reduce them to the board. */
 async function gatherBoard(ctx: CliContext): Promise<Board> {
   const config = loadUserConfig();
-  const views = parseViews(config.panelViews);
+  const views = parseViews(config.panelViews, warnConfig);
   const adapter = await authenticatedTracker();
   // The same call the TUI's global poll makes, so the issue universe matches.
   const issues = await adapter.getMyIssues();
@@ -752,7 +764,7 @@ export async function handleWorkflow(
 
     case "statuses": {
       const config = loadUserConfig();
-      const views = parseViews(config.panelViews);
+      const views = parseViews(config.panelViews, warnConfig);
       const adapter = await authenticatedTracker();
       const [states, issues] = await Promise.all([
         adapter.listWorkflowStates(),

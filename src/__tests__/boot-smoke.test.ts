@@ -1,6 +1,6 @@
 import { describe, expect, test, afterAll } from "bun:test";
 import { Terminal } from "bun-pty";
-import { mkdtempSync, rmSync, writeFileSync } from "fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 
@@ -129,4 +129,86 @@ describe("jmux refuses a corrupt config", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+
+// Nothing may write to stderr while the alt screen is up.
+//
+// jmux's stderr *is* the terminal it has just taken over, so a byte written
+// there lands on the composited frame — and the renderer, which re-emits only
+// cells whose attributes changed, may never paint over it. The adapter auth
+// report is the case that always hit: `initAdapters` runs from a
+// `queueMicrotask`, so it cannot resolve before module evaluation has enabled
+// the alt screen, and a machine with a code host configured and no token
+// corrupted its first frame every single boot.
+//
+// This is invisible to every unit test either side of the glue: the notice
+// module's channel selection is covered in notice.test.ts, and what it is worth
+// depends entirely on main.ts setting the flag in the same breath as the escape
+// sequence that makes it true.
+describe("jmux keeps stderr off the alt screen", () => {
+  test.skipIf(!TMUX)(
+    "an adapter that cannot authenticate reports without touching the frame",
+    async () => {
+      const home = mkdtempSync(join(tmpdir(), "jmux-stderr-"));
+      mkdirSync(join(home, ".config", "jmux"), { recursive: true });
+      // A host no credential can be found for, so the failure is deterministic
+      // and needs no network: `readGlabToken` asks glab about `127.0.0.1:9`,
+      // which it has never heard of, and the scratch HOME holds no token file.
+      writeFileSync(
+        join(home, ".config", "jmux", "config.json"),
+        JSON.stringify({ adapters: { codeHost: { type: "gitlab", url: "http://127.0.0.1:9/api/v4" } } }),
+      );
+
+      let output = "";
+      let exitCode: number | null = null;
+      const pty = new Terminal(
+        process.execPath,
+        ["run", join(import.meta.dir, "..", "main.ts"), "--socket", SOCKET],
+        {
+          name: "xterm-256color",
+          cols: 120,
+          rows: 40,
+          env: {
+            ...process.env,
+            HOME: home,
+            TERM: "xterm-256color",
+            JMUX: "",
+            TMUX: "",
+            TMUX_PANE: "",
+            // Or the developer's own token makes this adapter authenticate and
+            // the test passes while asserting nothing.
+            GITLAB_TOKEN: "",
+            GITLAB_PRIVATE_TOKEN: "",
+            GITLAB_PERSONAL_ACCESS_TOKEN: "",
+          },
+        },
+      );
+      pty.onData((d: string) => { output += d; });
+      pty.onExit((e: { exitCode: number }) => { exitCode = e.exitCode; });
+
+      await Bun.sleep(6000);
+      // Read before killing — `pty.kill()` fires onExit, so a check after it
+      // reports the teardown rather than the boot.
+      const alive = exitCode === null;
+      try { pty.kill(); } catch {}
+      killServer();
+
+      const logPath = join(home, ".config", "jmux", "jmux.log");
+      const log = existsSync(logPath) ? readFileSync(logPath, "utf-8") : "";
+      rmSync(home, { recursive: true, force: true });
+
+      expect({ alive, tail: output.slice(-400) }).toMatchObject({ alive: true });
+      // The notice really fired — without this the assertion below passes for
+      // the wrong reason on any boot that never reached the adapters.
+      expect(log).toContain("gitlab adapter auth failed");
+      // And it did not arrive as a raw stderr line on the frame. The `jmux: `
+      // prefix belongs to the stderr channel alone; the toast carries the bare
+      // message, so this discriminates between the two.
+      const altScreen = output.indexOf("\x1b[?1049h");
+      expect(altScreen).toBeGreaterThanOrEqual(0);
+      expect(output.slice(altScreen)).not.toContain("jmux: gitlab adapter");
+    },
+    20_000,
+  );
 });

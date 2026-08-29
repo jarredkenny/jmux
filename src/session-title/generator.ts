@@ -84,7 +84,10 @@ function clampNumber(value: unknown, fallback: number, min: number, max: number)
  * indistinguishable from "off", which is also the default.
  *
  * `warn` and `lookup` are injected so the whole decision table tests without
- * capturing stderr or needing the command to exist.
+ * capturing stderr or needing the command to exist. The messages carry no
+ * `jmux:` prefix: the sink owns the channel, so it owns how the channel labels
+ * itself. Prefixing here put the word in twice on the one channel that adds its
+ * own — every one of these landed in jmux.log as `[jmux] jmux: …`.
  */
 export function resolveTitleConfig(
   raw: unknown,
@@ -97,18 +100,18 @@ export function resolveTitleConfig(
 
   if (!Array.isArray(cfg.command)) {
     warn(
-      'jmux: sessionTitle.command must be an argv array, not a string — use ["claude", "-p"], not "claude -p"',
+      'sessionTitle.command must be an argv array, not a string — use ["claude", "-p"], not "claude -p"',
     );
     return null;
   }
   if (cfg.command.length === 0 || !cfg.command.every((a) => typeof a === "string" && a.length > 0)) {
-    warn("jmux: sessionTitle.command must be a non-empty array of non-empty strings — session naming is off");
+    warn("sessionTitle.command must be a non-empty array of non-empty strings — session naming is off");
     return null;
   }
 
   const command = cfg.command as string[];
   if (lookup(command[0]!) === null) {
-    warn(`jmux: sessionTitle.command "${command[0]}" was not found on PATH — session naming will never produce a title`);
+    warn(`sessionTitle.command "${command[0]}" was not found on PATH — session naming will never produce a title`);
   }
 
   return {

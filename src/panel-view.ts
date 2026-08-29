@@ -236,7 +236,25 @@ export const DEFAULT_VIEWS: PanelView[] = [
   },
 ];
 
-export function parseViews(raw: unknown): PanelView[] {
+/**
+ * Turn the stored `panelViews` array into views, reporting what it discarded.
+ *
+ * The complaint used to go straight to `process.stderr`, which the alt screen
+ * turns into frame corruption — and this runs again on every config hot reload,
+ * once per invalid entry with no dedupe, so a settings screen persisting on its
+ * 250ms debounce painted a burst of them over the sidebar.
+ *
+ * `warn` is injected for the reason `resolveTitleConfig` injects its own: this
+ * is a parser, and a parser that reaches for a module-global sink cannot be
+ * tested without setting up the sink — which is disk I/O and process-wide state
+ * for a pure transformation of an array. Every caller that has somewhere to put
+ * a complaint passes one; the silent default is for the callers that do not,
+ * and is the behaviour a caller who forgets deserves rather than a crash.
+ */
+export function parseViews(
+  raw: unknown,
+  warn: (message: string) => void = () => {},
+): PanelView[] {
   if (!Array.isArray(raw)) return DEFAULT_VIEWS;
   const views: PanelView[] = [];
   for (const entry of raw) {
@@ -247,7 +265,7 @@ export function parseViews(raw: unknown): PanelView[] {
     if (source !== "issues" && source !== "mrs") continue;
     const scope = filter?.scope;
     if (!VALID_COMBOS.some((c) => c.source === source && c.scope === scope)) {
-      process.stderr.write(`jmux: invalid panelView "${id}" — ${source}+${scope} is not a valid combination\n`);
+      warn(`invalid panelView "${id}" — ${source}+${scope} is not a valid combination`);
       continue;
     }
     views.push({
